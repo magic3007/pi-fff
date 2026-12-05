@@ -1,51 +1,9 @@
-import * as piCodingAgent from "@earendil-works/pi-coding-agent";
-import type { ExtensionContext, KeybindingsManager } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProviderFactory } from "@oh-my-pi/pi-coding-agent";
 import type { FffRuntime } from "./fff.ts";
 
-type EditorComponent = ReturnType<NonNullable<Parameters<ExtensionContext["ui"]["setEditorComponent"]>[0]>>;
-
-type AutocompleteItem = { value: string; label: string; description?: string };
-type AutocompleteSuggestions = { items: AutocompleteItem[]; prefix: string };
-type AutocompleteProvider = {
-	getSuggestions(
-		lines: string[],
-		cursorLine: number,
-		cursorCol: number,
-		options: { signal: AbortSignal; force?: boolean },
-	): Promise<AutocompleteSuggestions | null>;
-	applyCompletion(
-		lines: string[],
-		cursorLine: number,
-		cursorCol: number,
-		item: AutocompleteItem,
-		prefix: string,
-	): { lines: string[]; cursorLine: number; cursorCol: number };
-};
-type TUI = unknown;
-type EditorTheme = unknown;
-
-type CustomEditorBase = new (
-	tui: TUI,
-	theme: EditorTheme,
-	keybindings: KeybindingsManager,
-) => EditorComponent & {
-	setAutocompleteProvider(provider: AutocompleteProvider): void;
-};
-
-const BaseEditor: CustomEditorBase =
-	(piCodingAgent as unknown as { CustomEditor?: CustomEditorBase }).CustomEditor ??
-	(class {
-		getText(): string {
-			return "";
-		}
-		setText(_text: string): void {}
-		handleInput(_data: string): void {}
-		render(_width: number): string[] {
-			return [];
-		}
-		invalidate(): void {}
-		setAutocompleteProvider(_provider: AutocompleteProvider): void {}
-	} as unknown as CustomEditorBase);
+export type AutocompleteProvider = Parameters<AutocompleteProviderFactory>[0];
+export type AutocompleteSuggestions = NonNullable<Awaited<ReturnType<AutocompleteProvider["getSuggestions"]>>>;
+export type AutocompleteItem = AutocompleteSuggestions["items"][number];
 
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
 const MAX_RESULTS = 20;
@@ -109,21 +67,6 @@ function toSuggestion(relativePath: string, label: string, description: string, 
 	};
 }
 
-/**
- * Hosts disagree on the 4th `getSuggestions` argument: pi passes
- * `{ signal, force? }`, while omp passes the bare `AbortSignal` (plus an
- * `onPartial` callback). Accept both — reading `.signal` off a bare
- * AbortSignal throws, and a throwing provider makes the host cancel
- * autocomplete outright, which silently kills the `@` popup.
- */
-type AutocompleteSignalArg = AbortSignal | { signal?: AbortSignal; force?: boolean } | undefined;
-
-function resolveSignal(arg: unknown): AbortSignal | undefined {
-	if (!arg) return undefined;
-	if (typeof (arg as AbortSignal).aborted === "boolean") return arg as AbortSignal;
-	return (arg as { signal?: AbortSignal }).signal;
-}
-
 export class FffAtAutocompleteProvider implements AutocompleteProvider {
 	readonly #baseProvider: AutocompleteProvider;
 	readonly #runtime: FffRuntime;
@@ -137,13 +80,10 @@ export class FffAtAutocompleteProvider implements AutocompleteProvider {
 		lines: string[],
 		cursorLine: number,
 		cursorCol: number,
-		signalOrOptions: AutocompleteSignalArg,
+		signal?: AbortSignal,
+		onPartial?: (suggestions: AutocompleteSuggestions) => void,
 	): Promise<AutocompleteSuggestions | null> {
-		const signal = resolveSignal(signalOrOptions);
-		// Forward the argument untouched: whatever shape the host sent is the shape
-		// its own base provider expects.
-		const forward = () =>
-			this.#baseProvider.getSuggestions(lines, cursorLine, cursorCol, signalOrOptions as { signal: AbortSignal });
+		const forward = () => this.#baseProvider.getSuggestions(lines, cursorLine, cursorCol, signal, onPartial);
 		const currentLine = lines[cursorLine] ?? "";
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 		const atPrefix = extractAtPrefix(textBeforeCursor);
@@ -176,28 +116,26 @@ export class FffAtAutocompleteProvider implements AutocompleteProvider {
 		cursorCol: number,
 		item: AutocompleteItem,
 		prefix: string,
-	): { lines: string[]; cursorLine: number; cursorCol: number } {
+	): ReturnType<AutocompleteProvider["applyCompletion"]> {
 		void this.#runtime.trackQuery(prefix, normalizeInsertedPath(item.value));
 		return this.#baseProvider.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
 	}
-
-	shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean {
-		const candidate = this.#baseProvider as AutocompleteProvider & {
-			shouldTriggerFileCompletion?: (l: string[], line: number, col: number) => boolean;
-		};
-		return candidate.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true;
-	}
 }
 
-export class FffEditor extends BaseEditor {
-	readonly #runtime: FffRuntime;
-
-	constructor(tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager, runtime: FffRuntime) {
-		super(tui, theme, keybindings);
-		this.#runtime = runtime;
-	}
-
-	setAutocompleteProvider(provider: AutocompleteProvider): void {
-		super.setAutocompleteProvider(new FffAtAutocompleteProvider(provider, this.#runtime));
-	}
+/**
+ * Stack fff's `@` completion on the host's provider: the two methods fff owns
+ * come from {@link FffAtAutocompleteProvider}, every other member is forwarded
+ * to the wrapped provider so host features (inline hints, sync slash and
+ * model-mention completion) keep working.
+ */
+export function withFffAutocomplete(base: AutocompleteProvider, runtime: FffRuntime): AutocompleteProvider {
+	const provider = new FffAtAutocompleteProvider(base, runtime);
+	return new Proxy(base, {
+		get(target, property) {
+			if (property === "getSuggestions") return provider.getSuggestions.bind(provider);
+			if (property === "applyCompletion") return provider.applyCompletion.bind(provider);
+			const value = Reflect.get(target, property, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
 }

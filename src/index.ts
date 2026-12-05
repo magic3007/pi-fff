@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProviderFactory } from "@oh-my-pi/pi-coding-agent";
 import {
 	ALL_FEATURE_KEYS,
 	CUSTOM_TOOL_NAMES,
@@ -7,7 +8,7 @@ import {
 	saveGlobalFeatureState,
 	type FeatureKey,
 } from "./extension-common.ts";
-import { FffEditor } from "./editor.ts";
+import { withFffAutocomplete } from "./editor.ts";
 import { FffRuntime } from "./fff.ts";
 import { registerCommands } from "./register-commands.ts";
 import { registerTools } from "./register-tools.ts";
@@ -37,13 +38,15 @@ export default function (pi: ExtensionAPI) {
 		pi.setActiveTools(Array.from(activeTools));
 	};
 
+	let autocompleteRegistered = false;
+
 	const applyUiConfiguration = (ctx: ExtensionContext) => {
-		if (
-			isFeatureEnabled("autocomplete") &&
-			runtime &&
-			typeof (ctx.ui as { setEditorComponent?: unknown }).setEditorComponent === "function"
-		) {
-			ctx.ui.setEditorComponent((tui, theme, keybindings) => new FffEditor(tui, theme, keybindings, runtime!));
+		if (!autocompleteRegistered) {
+			const ui = ctx.ui as unknown as { addAutocompleteProvider(factory: AutocompleteProviderFactory): void };
+			ui.addAutocompleteProvider(current =>
+				isFeatureEnabled("autocomplete") && runtime ? withFffAutocomplete(current, runtime) : current,
+			);
+			autocompleteRegistered = true;
 		}
 
 		syncCustomToolActivation();

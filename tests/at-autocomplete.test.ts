@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions } from "@earendil-works/pi-tui";
-import { FffAtAutocompleteProvider } from "../src/editor.ts";
+import {
+	FffAtAutocompleteProvider,
+	withFffAutocomplete,
+	type AutocompleteItem,
+	type AutocompleteProvider,
+	type AutocompleteSuggestions,
+} from "../src/editor.ts";
 import type { FffRuntime } from "../src/fff.ts";
 
 type SuggestionCall = {
 	lines: string[];
 	cursorLine: number;
 	cursorCol: number;
-	options: unknown;
+	signal: AbortSignal | undefined;
+	onPartial: unknown;
 };
 
 function candidate(relativePath: string, matchType = "fuzzy_filename") {
@@ -31,9 +37,10 @@ class FakeBaseProvider implements AutocompleteProvider {
 		lines: string[],
 		cursorLine: number,
 		cursorCol: number,
-		options: { signal: AbortSignal },
+		signal?: AbortSignal,
+		onPartial?: (suggestions: AutocompleteSuggestions) => void,
 	): Promise<AutocompleteSuggestions | null> {
-		this.calls.push({ lines, cursorLine, cursorCol, options });
+		this.calls.push({ lines, cursorLine, cursorCol, signal, onPartial });
 		return this.result;
 	}
 
@@ -70,12 +77,12 @@ function lines(...text: string[]): string[] {
 	return text;
 }
 
-test("accepts the pi host shape: { signal } as the 4th argument", async () => {
+test("resolves an @ prefix through fff", async () => {
 	const base = new FakeBaseProvider();
 	const { runtime, queries } = makeRuntime();
 	const provider = new FffAtAutocompleteProvider(base, runtime);
 
-	const result = await provider.getSuggestions(lines("@src/ap"), 0, 7, { signal: new AbortController().signal });
+	const result = await provider.getSuggestions(lines("@src/ap"), 0, 7, new AbortController().signal);
 
 	assert.deepEqual(queries, ["src/ap"]);
 	assert.deepEqual(result, {
@@ -91,29 +98,17 @@ test("accepts the pi host shape: { signal } as the 4th argument", async () => {
 	assert.equal(base.calls.length, 0, "base provider must not run when fff has matches");
 });
 
-test("accepts the omp host shape: a bare AbortSignal", async () => {
-	const base = new FakeBaseProvider();
-	const { runtime, queries } = makeRuntime();
-	const provider = new FffAtAutocompleteProvider(base, runtime);
-
-	const result = await provider.getSuggestions(lines("@src/ap"), 0, 7, new AbortController().signal);
-
-	assert.deepEqual(queries, ["src/ap"], "a bare signal must not throw before the lookup");
-	assert.equal(result?.prefix, "@src/ap");
-	assert.equal(result?.items[0]?.value, "@src/app.ts");
-});
-
-test("tolerates a missing 4th argument", async () => {
+test("tolerates a missing signal", async () => {
 	const base = new FakeBaseProvider();
 	const { runtime } = makeRuntime();
 	const provider = new FffAtAutocompleteProvider(base, runtime);
 
-	const result = await provider.getSuggestions(lines("@src"), 0, 4, undefined);
+	const result = await provider.getSuggestions(lines("@src"), 0, 4);
 
 	assert.equal(result?.prefix, "@src");
 });
 
-test("returns null when the bare signal is already aborted", async () => {
+test("returns null when the signal is already aborted", async () => {
 	const base = new FakeBaseProvider();
 	const { runtime, queries } = makeRuntime();
 	const provider = new FffAtAutocompleteProvider(base, runtime);
@@ -126,20 +121,6 @@ test("returns null when the bare signal is already aborted", async () => {
 	assert.equal(result, null);
 	assert.deepEqual(queries, [], "an aborted request must not hit fff");
 	assert.equal(base.calls.length, 0);
-});
-
-test("returns null when the { signal } shape is already aborted", async () => {
-	const base = new FakeBaseProvider();
-	const { runtime, queries } = makeRuntime();
-	const provider = new FffAtAutocompleteProvider(base, runtime);
-
-	const controller = new AbortController();
-	controller.abort();
-
-	const result = await provider.getSuggestions(lines("@src"), 0, 4, { signal: controller.signal });
-
-	assert.equal(result, null);
-	assert.deepEqual(queries, []);
 });
 
 test("aborting while fff is in flight falls back without throwing", async () => {
@@ -159,17 +140,19 @@ test("aborting while fff is in flight falls back without throwing", async () => 
 	assert.equal(base.calls.length, 1, "an aborted in-flight lookup yields to the base provider");
 });
 
-test("forwards non-@ text to the base provider in the host's own shape", async () => {
+test("forwards non-@ text with the signal and onPartial callback", async () => {
 	const base = new FakeBaseProvider({ items: [{ value: "x", label: "x" }], prefix: "x" });
 	const { runtime, queries } = makeRuntime();
 	const provider = new FffAtAutocompleteProvider(base, runtime);
 
-	const bareSignal = new AbortController().signal;
-	await provider.getSuggestions(lines("src/ap"), 0, 6, bareSignal);
+	const signal = new AbortController().signal;
+	const onPartial = () => {};
+	await provider.getSuggestions(lines("src/ap"), 0, 6, signal, onPartial);
 
 	assert.deepEqual(queries, [], "plain paths are the base provider's business");
 	assert.equal(base.calls.length, 1);
-	assert.equal(base.calls[0]?.options, bareSignal, "the signal shape must pass through unchanged");
+	assert.equal(base.calls[0]?.signal, signal);
+	assert.equal(base.calls[0]?.onPartial, onPartial);
 });
 
 test("falls back to the base provider when fff returns no candidates", async () => {
@@ -219,14 +202,19 @@ test("applyCompletion records the query and delegates to the base provider", asy
 	assert.deepEqual(base.applied, [{ lines: ["@src"], item: '@"src/app.ts"', prefix: "@src" }]);
 });
 
-test("shouldTriggerFileCompletion delegates, defaulting to true", () => {
-	const { runtime } = makeRuntime();
-	const withoutHook = new FffAtAutocompleteProvider(new FakeBaseProvider(), runtime);
-	const withHook = new FffAtAutocompleteProvider(
-		Object.assign(new FakeBaseProvider(), { shouldTriggerFileCompletion: () => false }),
-		runtime,
-	);
+test("withFffAutocomplete forwards members fff does not own to the base provider", async () => {
+	const base = Object.assign(new FakeBaseProvider(), {
+		getInlineHint(this: FakeBaseProvider) {
+			return `hint:${this.result?.prefix ?? "none"}`;
+		},
+	});
+	const { runtime, queries } = makeRuntime();
+	const provider = withFffAutocomplete(base, runtime);
 
-	assert.equal(withoutHook.shouldTriggerFileCompletion?.([], 0, 0), true);
-	assert.equal(withHook.shouldTriggerFileCompletion?.([], 0, 0), false);
+	assert.equal(provider.getInlineHint?.(["@src"], 0, 4), "hint:none", "host members keep the base provider's `this`");
+	assert.deepEqual(queries, []);
+
+	const result = await provider.getSuggestions(lines("@src/ap"), 0, 7, new AbortController().signal);
+	assert.equal(result?.items[0]?.value, "@src/app.ts");
+	assert.deepEqual(queries, ["src/ap"]);
 });

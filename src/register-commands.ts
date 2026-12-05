@@ -1,15 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-const Key = {
-	up: "up",
-	down: "down",
-	left: "left",
-	right: "right",
-	space: "space",
-	enter: "enter",
-	escape: "escape",
-} as const;
+import { truncate } from "@oh-my-pi/pi-tui/text/width";
+import { buildStatusReport, FEATURE_DEFINITIONS, FFF_RUNTIME_NOT_READY_TEXT, type FeatureKey } from "./extension-common.ts";
+import { FffRuntime } from "./fff.ts";
 
-const KEY_SEQS: Record<string, readonly string[]> = {
+const KEY_SEQUENCES: Record<string, readonly string[]> = {
 	up: ["\x1b[A", "\x1bOA"],
 	down: ["\x1b[B", "\x1bOB"],
 	right: ["\x1b[C", "\x1bOC"],
@@ -19,32 +13,9 @@ const KEY_SEQS: Record<string, readonly string[]> = {
 	escape: ["\x1b"],
 };
 
-function matchesKey(data: string, key: string): boolean {
-	return KEY_SEQS[key]?.includes(data) ?? false;
+function isKey(data: string, key: keyof typeof KEY_SEQUENCES): boolean {
+	return KEY_SEQUENCES[key].includes(data);
 }
-
-function truncateToWidth(text: string, maxWidth: number): string {
-	if (maxWidth <= 0) return "";
-	let visible = 0;
-	let i = 0;
-	while (i < text.length) {
-		if (text[i] === "\x1b" && text[i + 1] === "[") {
-			const end = text.indexOf("m", i + 2);
-			if (end !== -1) {
-				i = end + 1;
-				continue;
-			}
-		}
-		if (visible >= maxWidth) {
-			return `${text.slice(0, i)}\x1b[0m`;
-		}
-		visible += 1;
-		i += 1;
-	}
-	return text;
-}
-import { buildStatusReport, FEATURE_DEFINITIONS, FFF_RUNTIME_NOT_READY_TEXT, type FeatureKey } from "./extension-common.ts";
-import { FffRuntime } from "./fff.ts";
 
 export type CommandRegistrationDeps = {
 	getRuntime(): FffRuntime | null;
@@ -68,14 +39,14 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandRegistrationDeps
 	pi.registerCommand("fff-features", {
 		description: "Toggle pi-fff features on or off",
 		handler: async (_args, ctx) => {
-			await ctx.ui.custom((tui, theme, _kb, done) => {
+			await ctx.ui.custom((ui, theme, _keybindings, done) => {
 				let selectedIndex = 0;
 				let cachedLines: string[] | undefined;
 				const draft = new Set<FeatureKey>(deps.getEnabledFeatures());
 
 				const refresh = () => {
 					cachedLines = undefined;
-					tui.requestRender();
+					ui.requestRender();
 				};
 
 				const toggleSelected = () => {
@@ -90,7 +61,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandRegistrationDeps
 					render(width: number) {
 						if (cachedLines) return cachedLines;
 						const lines: string[] = [];
-						const add = (text: string) => lines.push(truncateToWidth(text, width));
+						const add = (text: string) => lines.push(truncate(text, width));
 
 						add(theme.fg("accent", theme.bold("pi-fff feature flags")));
 						add(theme.fg("dim", "Space toggles • Enter saves • Esc cancels"));
@@ -116,21 +87,21 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandRegistrationDeps
 						cachedLines = undefined;
 					},
 					handleInput(data: string) {
-						if (matchesKey(data, Key.up)) {
+						if (isKey(data, "up")) {
 							selectedIndex = Math.max(0, selectedIndex - 1);
 							refresh();
 							return;
 						}
-						if (matchesKey(data, Key.down)) {
+						if (isKey(data, "down")) {
 							selectedIndex = Math.min(FEATURE_DEFINITIONS.length - 1, selectedIndex + 1);
 							refresh();
 							return;
 						}
-						if (matchesKey(data, Key.space) || matchesKey(data, Key.left) || matchesKey(data, Key.right) || data === " ") {
+						if (isKey(data, "space") || isKey(data, "left") || isKey(data, "right")) {
 							toggleSelected();
 							return;
 						}
-						if (matchesKey(data, Key.enter)) {
+						if (isKey(data, "enter")) {
 							deps.setEnabledFeatures(new Set(draft));
 							void deps.persistFeatures();
 							deps.applyUiConfiguration(ctx);
@@ -138,7 +109,7 @@ export function registerCommands(pi: ExtensionAPI, deps: CommandRegistrationDeps
 							done(undefined);
 							return;
 						}
-						if (matchesKey(data, Key.escape)) {
+						if (isKey(data, "escape")) {
 							ctx.ui.notify("pi-fff feature changes cancelled", "info");
 							done(undefined);
 						}
